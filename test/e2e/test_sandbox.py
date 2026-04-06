@@ -177,7 +177,7 @@ def test_sandbox_dryrun_openclaw_custom_image():
 @skip_if_no_container
 @skip_if_ppc64le
 @skip_if_s390x
-@pytest.mark.parametrize("agent", ["goose", "opencode"])
+@pytest.mark.parametrize("agent", ["goose", "opencode", "openclaw"])
 def test_sandbox_run(sandbox_ctx, agent):
     """Agent should run successfully."""
     result = sandbox_ctx.check_output(["ramalama", "sandbox", agent, "--thinking=off", TEST_MODEL, "hi"])
