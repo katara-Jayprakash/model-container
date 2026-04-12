@@ -1,4 +1,5 @@
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -48,11 +49,14 @@ def _make_openclaw_args(engine="podman"):
         dryrun=False,
         quiet=True,
         openclaw_image="ghcr.io/openclaw/openclaw:latest",
+        openclaw_port=18789,
+        state_dir=None,
         name="ramalama_model_abc",
         port="8080",
         thinking=False,
         workdir=None,
         subcommand="sandbox",
+        debug=False,
         ARGS=[],
     )
 
@@ -139,14 +143,20 @@ def test_sandbox_no_subcommand(capsys):
 def test_agent_network(agent):
     """Agent should setup container networking"""
     _, obj = _build_agent(agent)
-    assert "--network=container:ramalama_model_abc" in obj.engine.exec_args
+    try:
+        assert "--network=container:ramalama_model_abc" in obj.engine.exec_args
+    finally:
+        obj.cleanup()
 
 
 @pytest.mark.parametrize("agent", ["goose", "opencode", "openclaw"])
 def test_agent_interactive(agent):
     """Agent should set the -i option"""
     _, obj = _build_agent(agent)
-    assert "-i" in obj.engine.exec_args
+    try:
+        assert "-i" in obj.engine.exec_args
+    finally:
+        obj.cleanup()
 
 
 @pytest.mark.parametrize("agent", ["goose", "opencode", "openclaw"])
@@ -156,18 +166,26 @@ def test_agent_workdir(agent):
     cls = Goose if agent == "goose" else OpenCode if agent == "opencode" else OpenClaw
     args.workdir = "/tmp/myproject"
     obj = cls(args, "test-model")
-    cmd = obj.engine.exec_args
-    assert "--workdir=/work" in cmd
-    assert "/tmp/myproject:/work:rw" in cmd
+    try:
+        cmd = obj.engine.exec_args
+        assert "--workdir=/work" in cmd
+        assert "/tmp/myproject:/work:rw" in cmd
+    finally:
+        obj.cleanup()
 
 
 @pytest.mark.parametrize("agent", ["goose", "opencode", "openclaw"])
 def test_agent_no_workdir(agent):
     """Agent should not add volume or --workdir when workdir is not set."""
     _, obj = _build_agent(agent)
-    cmd = obj.engine.exec_args
-    assert "--workdir=/work" not in cmd
-    assert "-v" not in cmd
+    try:
+        cmd = obj.engine.exec_args
+        assert "--workdir=/work" not in cmd
+        # Check no workdir volume is mounted (OpenClaw mounts a config volume, which is fine)
+        workdir_volumes = [arg for arg in cmd if ":/work:" in arg]
+        assert len(workdir_volumes) == 0
+    finally:
+        obj.cleanup()
 
 
 # --- Goose-specific tests ---
@@ -302,41 +320,193 @@ def test_openclaw_custom_image():
 
 
 def test_openclaw_env_vars():
-    """OpenClaw should set environment for local OpenAI-compatible provider"""
+    """OpenClaw should set environment for local OpenAI-compatible provider on both engines"""
     args = _make_openclaw_args()
     openclaw = OpenClaw(args, "Qwen3-4B-Q4_K_M")
-    cmd = openclaw.engine.exec_args
-    assert "OPENAI_BASE_URL=http://localhost:8080/v1" in cmd
-    assert "OPENAI_API_KEY=ramalama" in cmd
-    assert "OPENCLAW_SKIP_CHANNELS=1" in cmd
-    assert "OPENCLAW_SKIP_GMAIL_WATCHER=1" in cmd
-    assert "OPENCLAW_SKIP_CRON=1" in cmd
-    assert "OPENCLAW_SKIP_CANVAS_HOST=1" in cmd
+    try:
+        # Client engine env vars
+        cmd = openclaw.engine.exec_args
+        assert "OPENAI_BASE_URL=http://localhost:8080/v1" in cmd
+        assert "OPENAI_API_KEY=ramalama" in cmd
+        assert "OPENCLAW_CONFIG_PATH=/etc/openclaw/ramalama.json" in cmd
+        assert "OPENCLAW_SKIP_CHANNELS=1" in cmd
+        assert "OPENCLAW_SKIP_GMAIL_WATCHER=1" in cmd
+        assert "OPENCLAW_SKIP_CRON=1" in cmd
+        assert "OPENCLAW_SKIP_CANVAS_HOST=1" in cmd
+        # Gateway engine env vars
+        gw_cmd = openclaw.gateway_engine.exec_args
+        assert "OPENAI_BASE_URL=http://localhost:8080/v1" in gw_cmd
+        assert "OPENAI_API_KEY=ramalama" in gw_cmd
+        assert "OPENCLAW_CONFIG_PATH=/etc/openclaw/ramalama.json" in gw_cmd
+    finally:
+        openclaw.cleanup()
+
+
+def test_openclaw_env_custom_port():
+    """OpenClaw should honour a non-default port in env and launch config"""
+    args = _make_openclaw_args()
+    args.port = "9999"
+    openclaw = OpenClaw(args, "Qwen3-4B-Q4_K_M")
+    try:
+        cmd = openclaw.engine.exec_args
+        assert "OPENAI_BASE_URL=http://localhost:9999/v1" in cmd
+        # Config file should also use the overridden port
+        with open(openclaw.config_file_path) as f:
+            config = json.load(f)
+        assert config["models"]["providers"]["openai"]["baseUrl"] == "http://localhost:9999/v1"
+    finally:
+        openclaw.cleanup()
+
+
+def test_openclaw_config_file():
+    """OpenClaw should write a correct JSON config file"""
+    args = _make_openclaw_args()
+    model_name = "test-model"
+    openclaw = OpenClaw(args, model_name)
+    try:
+        assert os.path.exists(openclaw.config_file_path)
+        with open(openclaw.config_file_path) as f:
+            config = json.load(f)
+        # Validate provider configuration
+        assert config["models"]["providers"]["openai"]["apiKey"] == "ramalama"
+        assert "8080" in config["models"]["providers"]["openai"]["baseUrl"]
+        # Validate default agent model
+        assert config["agents"]["defaults"]["model"]["primary"] == f"openai/{model_name}"
+        # Validate gateway configuration
+        assert config["gateway"]["mode"] == "local"
+        assert config["gateway"]["bind"] == "loopback"
+    finally:
+        openclaw.cleanup()
+
+
+def test_openclaw_cleanup():
+    """OpenClaw cleanup should remove the temporary config file"""
+    args = _make_openclaw_args()
+    openclaw = OpenClaw(args, "test-model")
+    config_path = openclaw.config_file_path
+    assert os.path.exists(config_path)
+    openclaw.cleanup()
+    assert not os.path.exists(config_path)
+    # cleanup should be idempotent
+    openclaw.cleanup()
 
 
 def test_openclaw_with_tty(monkeypatch):
-    """OpenClaw should launch TUI when run with a tty and no args"""
+    """OpenClaw client should launch TUI connecting to gateway when run with a tty"""
     monkeypatch.setattr("ramalama.engine.sys.stdin.isatty", lambda: True)
     args = _make_openclaw_args()
     openclaw = OpenClaw(args, "test-model")
-    script = openclaw.engine.exec_args[-1]
-    assert "exec node dist/index.js tui --session main" in script
+    try:
+        assert openclaw.engine.exec_args[-6:] == [
+            "openclaw", "tui", "--url", "ws://localhost:18789", "--session", "main"
+        ]
+    finally:
+        openclaw.cleanup()
 
 
 def test_openclaw_no_tty(monkeypatch):
-    """OpenClaw should read stdin as message when run without a tty"""
+    """OpenClaw client should read stdin as message when run without a tty"""
     monkeypatch.setattr("ramalama.engine.sys.stdin.isatty", lambda: False)
     args = _make_openclaw_args()
     openclaw = OpenClaw(args, "test-model")
-    script = openclaw.engine.exec_args[-1]
-    assert 'msg="$(cat)"' in script
-    assert 'node dist/index.js agent --local --session-id ramalama --message "$msg"' in script
+    try:
+        assert openclaw.engine.exec_args[-2:] == [
+            "-c", 'msg="$(cat)"; exec openclaw agent --url ws://localhost:18789'
+            ' --session-id ramalama --message "$msg"'
+        ]
+    finally:
+        openclaw.cleanup()
 
 
 def test_openclaw_args():
-    """OpenClaw should run a local one-shot agent call when args are passed"""
+    """OpenClaw client should run a one-shot agent call connecting to gateway"""
     args = _make_openclaw_args()
     args.ARGS = ["hello", "ramalama"]
     openclaw = OpenClaw(args, "test-model")
-    script = openclaw.engine.exec_args[-1]
-    assert "node dist/index.js agent --local --session-id ramalama --message 'hello ramalama'" in script
+    try:
+        assert openclaw.engine.exec_args[-8:] == [
+            "openclaw", "agent", "--url", "ws://localhost:18789",
+            "--session-id", "ramalama", "--message", "hello ramalama"
+        ]
+    finally:
+        openclaw.cleanup()
+
+
+def test_openclaw_gateway_engine():
+    """OpenClaw should create a detached gateway engine running openclaw gateway run"""
+    args = _make_openclaw_args()
+    openclaw = OpenClaw(args, "test-model")
+    try:
+        gw = openclaw.gateway_engine.exec_args
+        # Gateway should be detached
+        assert "-d" in gw
+        # Gateway should NOT be interactive
+        assert "-i" not in gw
+        # Gateway should expose the port
+        assert "--expose" in gw
+        assert "18789" in gw
+        # Gateway should share network with model server
+        assert "--network=container:ramalama_model_abc" in gw
+        # Gateway command should be openclaw gateway run
+        assert gw[-7:] == [
+            "openclaw", "gateway", "run", "--port", "18789", "--bind", "loopback"
+        ]
+    finally:
+        openclaw.cleanup()
+
+
+def test_openclaw_gateway_config_mounted():
+    """Both gateway and client engines should mount the same config file"""
+    args = _make_openclaw_args()
+    openclaw = OpenClaw(args, "test-model")
+    try:
+        config_path = openclaw.config_file_path
+        # Both should contain a volume mount for the config file
+        gw_volumes = [a for a in openclaw.gateway_engine.exec_args if config_path in a]
+        client_volumes = [a for a in openclaw.engine.exec_args if config_path in a]
+        assert len(gw_volumes) > 0, "Gateway should mount the config file"
+        assert len(client_volumes) > 0, "Client should mount the config file"
+        # Both should mount to the same container path
+        assert "/etc/openclaw/ramalama.json" in gw_volumes[0]
+        assert "/etc/openclaw/ramalama.json" in client_volumes[0]
+    finally:
+        openclaw.cleanup()
+
+
+def test_openclaw_debug_log_level():
+    """OpenClaw should set OPENCLAW_LOG_LEVEL=debug on both engines when debug is True"""
+    args = _make_openclaw_args()
+    args.debug = True
+    openclaw = OpenClaw(args, "test-model")
+    try:
+        assert "OPENCLAW_LOG_LEVEL=debug" in openclaw.engine.exec_args
+        assert "OPENCLAW_LOG_LEVEL=debug" in openclaw.gateway_engine.exec_args
+    finally:
+        openclaw.cleanup()
+
+
+def test_openclaw_no_debug_log_level():
+    """OpenClaw should not set OPENCLAW_LOG_LEVEL when debug is False"""
+    args = _make_openclaw_args()
+    args.debug = False
+    openclaw = OpenClaw(args, "test-model")
+    try:
+        assert "OPENCLAW_LOG_LEVEL=debug" not in openclaw.engine.exec_args
+        assert "OPENCLAW_LOG_LEVEL=debug" not in openclaw.gateway_engine.exec_args
+    finally:
+        openclaw.cleanup()
+
+
+def test_openclaw_state_dir():
+    """OpenClaw should mount state-dir on gateway engine"""
+    args = _make_openclaw_args()
+    args.state_dir = "/tmp/openclaw-state"
+    openclaw = OpenClaw(args, "test-model")
+    try:
+        gw = openclaw.gateway_engine.exec_args
+        assert "OPENCLAW_STATE_DIR=/var/lib/openclaw" in gw
+        volume_args = [arg for arg in gw if "/tmp/openclaw-state:" in arg]
+        assert len(volume_args) > 0, "Expected a volume mount for state_dir on gateway"
+        assert "/var/lib/openclaw:rw" in volume_args[0]
+    finally:
+        openclaw.cleanup()

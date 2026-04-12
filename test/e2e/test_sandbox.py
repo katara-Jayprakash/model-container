@@ -38,7 +38,7 @@ def sandbox_ctx():
     [
         ["goose", r"run -i -\s*$"],
         ["opencode", r"run --thinking=true\s*$"],
-        ["openclaw", r"node dist/index.js config set --batch-json"],
+        ["openclaw", r"openclaw gateway run --port 18789 --bind loopback"],
     ],
 )
 def test_sandbox_dryrun_default(agent, cmd):

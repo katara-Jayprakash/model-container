@@ -15,9 +15,10 @@ launched. If one or more arguments are provided, they are passed to the agent
 as instructions to process non-interactively. Commands may also be passed via
 stdin.
 
-Two containers are started: a model server (llama-server) and the agent
-container. They communicate via container networking. When the agent session
-exits, the model server container is automatically stopped and removed.
+Three containers are started: a model server (llama-server), an OpenClaw
+gateway container, and a client container. They communicate via container
+networking. When the client session exits, the gateway and model server
+containers are automatically stopped and removed.
 
 ## OPTIONS
 
@@ -176,6 +177,9 @@ On NVIDIA-based GPU systems, RamaLama defaults to using the
 #### **--openclaw-image**=*IMAGE*
 OpenClaw container image
 
+#### **--openclaw-port**=*PORT*
+OpenClaw gateway port (default: 18789)
+
 #### **--port**, **-p**
 port for AI Model server to listen on. It must be available. If not specified,
 a free port in the 8080-8180 range is selected, starting with 8080.
@@ -215,6 +219,9 @@ Specify a seed rather than using a random seed.
 
 #### **--selinux**=*true*
 Enable SELinux container separation
+
+#### **--state-dir**
+Local directory to mount into the OpenClaw gateway container for persistent state
 
 #### **--temp**="0.8"
 Temperature of the response from the AI Model.
