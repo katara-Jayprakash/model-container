@@ -255,7 +255,7 @@ class OpenClaw(Agent):
         self.config_file_path = self._write_config(args)
         self._gateway_name = f"openclaw-gateway-{args.name}"  # type: ignore[attr-defined]
 
-        # --- Gateway Engine (detached background container) ---
+        #  Gateway Engine (detached background container)
         self.gateway_engine = SandboxEngine(args)
         # Gateway runs detached, not interactive
         if "-i" in self.gateway_engine.exec_args:
@@ -271,7 +271,7 @@ class OpenClaw(Agent):
             "openclaw", "gateway", "run", "--port", str(args.openclaw_port), "--bind", "loopback"
         )
 
-        # --- Client Engine (foreground interactive container) ---
+        # Client Engine (foreground interactive container)
         self.engine.add_name(f"openclaw-{args.name}")  # type: ignore[attr-defined]
         self._add_env_to_engine(self.engine, args)
         self.engine.add_workdir(args)
