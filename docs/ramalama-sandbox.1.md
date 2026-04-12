@@ -13,8 +13,9 @@ in a container. The agent uses the model for reasoning and tool calling.
 The *agent* argument selects which AI agent to run. Currently supported agents:
 
 - **goose** - the Goose AI agent (https://github.com/block/goose)
-- **opencode** - the OpenCode AI agent (https://opencode.ai/)
 - **openclaw** - the OpenClaw AI agent (https://openclaw.ai/)
+- **opencode** - the OpenCode AI agent (https://opencode.ai/)
+
 
 ## OPTIONS
 
