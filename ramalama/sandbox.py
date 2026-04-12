@@ -1,6 +1,8 @@
 import argparse
 import json
+import os
 import platform
+import tempfile
 from collections.abc import Callable
 from typing import cast
 
@@ -65,6 +67,30 @@ def add_sandbox_subparsers(subparsers: argparse._SubParsersAction, img_comp: Cal
     parser.set_defaults(func=run_sandbox_opencode)
     yield parser
 
+    parser = subparsers.add_parser("openclaw", help="run OpenClaw in a sandbox, backed by a local AI Model")
+    if getattr(runtime, "_add_inference_args", None):
+        runtime._add_inference_args(parser, "serve")  # type: ignore[attr-defined]
+    parser.add_argument("MODEL", completer=model_comp)
+    parser.add_argument(
+        "--openclaw-image",
+        default="ghcr.io/openclaw/openclaw:2026.4.5",
+        completer=img_comp,
+        help="OpenClaw container image",
+    )
+    parser.add_argument(
+        "--openclaw-port",
+        type=int,
+        default=18789,
+        help="OpenClaw gateway port (default: 18789)",
+    )
+    parser.add_argument(
+        "--state-dir",
+        help="local directory to mount into the OpenClaw gateway container for state",
+    )
+    _add_common_sandbox_args(parser)
+    parser.set_defaults(func=run_sandbox_openclaw)
+    yield parser
+
 
 class SandboxEngineArgsType(BaseEngineArgsType):
     ARGS: list[str]
@@ -116,6 +142,12 @@ class Agent:
     def __init__(self, args: SandboxEngineArgsType, model_name: str):
         self.engine = SandboxEngine(args)
         self.model_name = model_name
+
+    def start_gateway(self) -> None:
+        """Start any gateway containers.  No-op for most agents."""
+
+    def cleanup(self) -> None:
+        """Clean up after the agent exits.  No-op for most agents."""
 
     def run(self) -> None:
         run_cmd(self.engine.exec_args, stdout=None, stdin=None)
@@ -202,12 +234,147 @@ class OpenCode(Agent):
         self.engine.add_env_option(f"OPENCODE_CONFIG_CONTENT={json.dumps(config)}")
 
 
+class OpenClawArgsType(SandboxEngineArgsType):
+    openclaw_image: str
+    openclaw_port: int
+    state_dir: str | None
+    debug: bool
+
+
+class OpenClaw(Agent):
+    """
+    Run OpenClaw in a sandbox using a gateway+client architecture.
+    A gateway container runs in the background, configured to communicate with the local model
+    server. A client container runs the TUI or agent, connecting to the gateway via websocket.
+    A JSON config file is written to a temporary file and mounted into both containers via
+    OPENCLAW_CONFIG_PATH.
+    """
+
+    def __init__(self, args: OpenClawArgsType, model_name: str) -> None:
+        super().__init__(args, model_name)
+        self.config_file_path = self._write_config(args)
+        self._gateway_name = f"openclaw-gateway-{args.name}"  # type: ignore[attr-defined]
+
+        #  Gateway Engine (detached background container)
+        self.gateway_engine = SandboxEngine(args)
+        # Gateway runs detached, not interactive
+        if "-i" in self.gateway_engine.exec_args:
+            self.gateway_engine.exec_args.remove("-i")
+        self.gateway_engine.add_args("-d")
+        self.gateway_engine.add_args("--expose", str(args.openclaw_port))
+        self.gateway_engine.add_name(self._gateway_name)
+        self._add_env_to_engine(self.gateway_engine, args)
+        self._add_state_dir_to_engine(self.gateway_engine, args)
+        self.gateway_engine.add_volume(self.config_file_path, "/etc/openclaw/ramalama.json")
+        self.gateway_engine.add_args(args.openclaw_image)
+        self.gateway_engine.add_args(
+            "openclaw", "gateway", "run", "--port", str(args.openclaw_port), "--bind", "loopback"
+        )
+
+        # Client Engine (foreground interactive container)
+        self.engine.add_name(f"openclaw-{args.name}")  # type: ignore[attr-defined]
+        self._add_env_to_engine(self.engine, args)
+        self.engine.add_workdir(args)
+        self.engine.add_volume(self.config_file_path, "/etc/openclaw/ramalama.json")
+        self.engine.add_args(args.openclaw_image)
+        if args.ARGS:
+            message = " ".join(args.ARGS)
+            self.engine.add_args(
+                "openclaw",
+                "agent",
+                "--url",
+                f"ws://localhost:{args.openclaw_port}",
+                "--session-id",
+                "ramalama",
+                "--message",
+                message,
+            )
+        elif self.engine.use_tty():
+            self.engine.add_args(
+                "openclaw", "tui", "--url", f"ws://localhost:{args.openclaw_port}", "--session", "main"
+            )
+        else:
+            self.engine.add_args(
+                "bash",
+                "-c",
+                f'msg="$(cat)"; exec openclaw agent --url ws://localhost:{args.openclaw_port}'
+                ' --session-id ramalama --message "$msg"',
+            )
+
+    def _write_config(self, args: OpenClawArgsType) -> str:
+        config = {
+            "models": {
+                "providers": {
+                    "openai": {
+                        "apiKey": "ramalama",
+                        "baseUrl": f"http://localhost:{args.port}/v1",
+                        "models": [],
+                    },
+                },
+            },
+            "agents": {
+                "defaults": {
+                    "model": {
+                        "primary": f"openai/{self.model_name}",
+                    },
+                },
+            },
+            "gateway": {
+                "mode": "local",
+                "bind": "loopback",
+            },
+        }
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False)
+        json.dump(config, tmp)
+        tmp.close()
+        return tmp.name
+
+    def start_gateway(self) -> None:
+        """Start the gateway container in detached mode."""
+        run_cmd(self.gateway_engine.exec_args, stdout=None)
+
+    def cleanup(self) -> None:
+        """Remove temporary config file and stop gateway container."""
+        if hasattr(self, "config_file_path") and self.config_file_path:
+            try:
+                os.unlink(self.config_file_path)
+            except OSError:
+                pass
+        if hasattr(self, "_gateway_name"):
+            try:
+                self.engine.args.ignore = True  # type: ignore[attr-defined]
+                stop_container(self.engine.args, self._gateway_name, remove=True)
+            except Exception:
+                pass
+
+    def _add_state_dir_to_engine(self, engine: SandboxEngine, args: OpenClawArgsType) -> None:
+        state_dir = getattr(args, "state_dir", None)
+        if state_dir:
+            engine.add_volume(state_dir, "/var/lib/openclaw", opts="rw")
+            engine.add_env_option("OPENCLAW_STATE_DIR=/var/lib/openclaw")
+
+    def _add_env_to_engine(self, engine: SandboxEngine, args: OpenClawArgsType) -> None:
+        engine.add_env_option(f"OPENAI_BASE_URL=http://localhost:{args.port}/v1")
+        engine.add_env_option("OPENAI_API_KEY=ramalama")
+        engine.add_env_option("OPENCLAW_CONFIG_PATH=/etc/openclaw/ramalama.json")
+        engine.add_env_option("OPENCLAW_SKIP_CHANNELS=1")
+        engine.add_env_option("OPENCLAW_SKIP_GMAIL_WATCHER=1")
+        engine.add_env_option("OPENCLAW_SKIP_CRON=1")
+        engine.add_env_option("OPENCLAW_SKIP_CANVAS_HOST=1")
+        if getattr(args, "debug", False):
+            engine.add_env_option("OPENCLAW_LOG_LEVEL=debug")
+
+
 def run_sandbox_goose(args: GooseArgsType):
     run_sandbox(args, Goose)
 
 
 def run_sandbox_opencode(args: OpenCodeArgsType):
     run_sandbox(args, OpenCode)
+
+
+def run_sandbox_openclaw(args: OpenClawArgsType):
+    run_sandbox(args, OpenClaw)
 
 
 def run_sandbox(args: SandboxEngineArgsType, agent_cls: type[Agent]):
@@ -229,6 +396,8 @@ def run_sandbox(args: SandboxEngineArgsType, agent_cls: type[Agent]):
     agent = agent_cls(args, model.model_alias)
 
     if args.dryrun:
+        if hasattr(agent, "gateway_engine"):
+            agent.gateway_engine.dryrun()
         agent.engine.dryrun()
         return
 
@@ -236,8 +405,12 @@ def run_sandbox(args: SandboxEngineArgsType, agent_cls: type[Agent]):
         # Wait for model server to be healthy
         model.wait_for_healthy(args)  # type: ignore[union-attr]
 
+        # Start gateway if the agent uses one (e.g. OpenClaw)
+        agent.start_gateway()
+
         # Launch agent
         agent.run()
     finally:
+        agent.cleanup()
         args.ignore = True  # type: ignore[attr-defined]
         stop_container(args, args.name, remove=True)  # type: ignore[attr-defined]
