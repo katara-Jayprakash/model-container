@@ -398,7 +398,12 @@ def test_openclaw_with_tty(monkeypatch):
     openclaw = OpenClaw(args, "test-model")
     try:
         assert openclaw.engine.exec_args[-6:] == [
-            "openclaw", "tui", "--url", "ws://localhost:18789", "--session", "main"
+            "openclaw",
+            "tui",
+            "--url",
+            "ws://localhost:18789",
+            "--session",
+            "main",
         ]
     finally:
         openclaw.cleanup()
@@ -411,8 +416,8 @@ def test_openclaw_no_tty(monkeypatch):
     openclaw = OpenClaw(args, "test-model")
     try:
         assert openclaw.engine.exec_args[-2:] == [
-            "-c", 'msg="$(cat)"; exec openclaw agent --url ws://localhost:18789'
-            ' --session-id ramalama --message "$msg"'
+            "-c",
+            'msg="$(cat)"; exec openclaw agent --url ws://localhost:18789 --session-id ramalama --message "$msg"',
         ]
     finally:
         openclaw.cleanup()
@@ -425,8 +430,14 @@ def test_openclaw_args():
     openclaw = OpenClaw(args, "test-model")
     try:
         assert openclaw.engine.exec_args[-8:] == [
-            "openclaw", "agent", "--url", "ws://localhost:18789",
-            "--session-id", "ramalama", "--message", "hello ramalama"
+            "openclaw",
+            "agent",
+            "--url",
+            "ws://localhost:18789",
+            "--session-id",
+            "ramalama",
+            "--message",
+            "hello ramalama",
         ]
     finally:
         openclaw.cleanup()
@@ -448,9 +459,7 @@ def test_openclaw_gateway_engine():
         # Gateway should share network with model server
         assert "--network=container:ramalama_model_abc" in gw
         # Gateway command should be openclaw gateway run
-        assert gw[-7:] == [
-            "openclaw", "gateway", "run", "--port", "18789", "--bind", "loopback"
-        ]
+        assert gw[-7:] == ["openclaw", "gateway", "run", "--port", "18789", "--bind", "loopback"]
     finally:
         openclaw.cleanup()
 

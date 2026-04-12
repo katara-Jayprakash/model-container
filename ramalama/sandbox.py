@@ -280,8 +280,14 @@ class OpenClaw(Agent):
         if args.ARGS:
             message = " ".join(args.ARGS)
             self.engine.add_args(
-                "openclaw", "agent", "--url", f"ws://localhost:{args.openclaw_port}",
-                "--session-id", "ramalama", "--message", message,
+                "openclaw",
+                "agent",
+                "--url",
+                f"ws://localhost:{args.openclaw_port}",
+                "--session-id",
+                "ramalama",
+                "--message",
+                message,
             )
         elif self.engine.use_tty():
             self.engine.add_args(
@@ -289,7 +295,8 @@ class OpenClaw(Agent):
             )
         else:
             self.engine.add_args(
-                "bash", "-c",
+                "bash",
+                "-c",
                 f'msg="$(cat)"; exec openclaw agent --url ws://localhost:{args.openclaw_port}'
                 ' --session-id ramalama --message "$msg"',
             )
